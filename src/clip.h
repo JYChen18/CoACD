@@ -18,57 +18,12 @@ namespace coacd
     short Triangulation(vector<vec3d> &border, vector<pair<int, int>> border_edges, vector<vec3i> &border_triangles, Plane &plane);
     void PrintEdgeSet(vector<pair<int, int>> edges);
 
-    inline void addPoint(map<int, int> &vertex_map, vector<vec3d> &border, vec3d pt, int id, int &idx)
+    inline void addPoint(map<int, int> &vertex_map, vector<vec3d> &border, const vec3d &point, int id, int &idx)
     {
-        if (vertex_map.find(id) == vertex_map.end())
+        if (vertex_map.emplace(id, idx).second)
         {
-            int flag = -1;
-            for (int i = 0; i < (int)border.size(); i++)
-            {
-                if ((fabs(border[i][0] - pt[0])) < 1e-4 && (fabs(border[i][1] - pt[1])) < 1e-4 && (fabs(border[i][2] - pt[2])) < 1e-4)
-                {
-                    flag = i;
-                    break;
-                }
-            }
-            if (flag == -1)
-            {
-                vertex_map[id] = idx;
-                border.push_back(pt);
-                idx++;
-            }
-            else
-                vertex_map[id] = flag;
-        }
-    }
-
-    inline void addEdgePoint(map<pair<int, int>, int> &edge_map, vector<vec3d> &border, vec3d pt, int id1, int id2, int &idx)
-    {
-        pair<int, int> edge1 = make_pair(id1, id2);
-        pair<int, int> edge2 = make_pair(id2, id1);
-        if (edge_map.find(edge1) == edge_map.end() && edge_map.find(edge2) == edge_map.end())
-        {
-            int flag = -1;
-            for (int i = 0; i < (int)border.size(); i++)
-            {
-                if ((fabs(border[i][0] - pt[0])) < 1e-4 && (fabs(border[i][1] - pt[1])) < 1e-4 && (fabs(border[i][2] - pt[2])) < 1e-4)
-                {
-                    flag = i;
-                    break;
-                }
-            }
-            if (flag == -1)
-            {
-                edge_map[edge1] = idx;
-                edge_map[edge2] = idx;
-                border.push_back(pt);
-                idx++;
-            }
-            else
-            {
-                edge_map[edge1] = flag;
-                edge_map[edge2] = flag;
-            }
+            border.push_back(point);
+            idx++;
         }
     }
 

@@ -435,6 +435,40 @@ namespace coacd
         map<pair<int, int>, int> edge_map;
         map<int, int> vertex_map;
 
+        const vec3d normal{plane.a, plane.b, plane.c};
+        int axis = -1;
+        for (int i = 0; i < 3; i++)
+        {
+            if (normal[i] != 0.0 && normal[(i + 1) % 3] == 0.0 && normal[(i + 2) % 3] == 0.0)
+                axis = i;
+        }
+
+        // Use the same signed distances for classification and intersection.
+        vector<double> distances(N);
+        for (int i = 0; i < N; i++)
+        {
+            const auto &p = mesh.points[i];
+            distances[i] = normal[0] * p[0] + normal[1] * p[1] + normal[2] * p[2] + plane.d;
+        }
+
+        auto addEdgePoint = [&](int a, int b)
+        {
+            // Both incident triangles and both child meshes share this intersection.
+            if (!edge_map.emplace(make_pair(a, b), idx).second)
+                return;
+
+            const double t = distances[a] / (distances[a] - distances[b]);
+            vec3d point;
+            for (int i = 0; i < 3; i++)
+                point[i] = std::lerp(mesh.points[a][i], mesh.points[b][i], t);
+            if (axis != -1)
+                point[axis] = -plane.d / normal[axis];
+
+            edge_map.emplace(make_pair(b, a), idx);
+            border.push_back(point);
+            idx++;
+        };
+
         for (int i = 0; i < (int)mesh.triangles.size(); i++)
         {
             int id0, id1, id2;
@@ -445,7 +479,8 @@ namespace coacd
             p0 = mesh.points[id0];
             p1 = mesh.points[id1];
             p2 = mesh.points[id2];
-            short s0 = plane.Side(p0), s1 = plane.Side(p1), s2 = plane.Side(p2);
+            auto side = [&](int id) { return (distances[id] > 0.0) - (distances[id] < 0.0); };
+            short s0 = side(id0), s1 = side(id1), s2 = side(id2);
             short sum = s0 + s1 + s2;
             if (s0 == 0 && s1 == 0 && s2 == 0)
             {
@@ -522,19 +557,17 @@ namespace coacd
             }
             else // different side
             {
-                bool f0, f1, f2;
-                vec3d pi0, pi1, pi2;
-                f0 = plane.IntersectSegment(p0, p1, pi0);
-                f1 = plane.IntersectSegment(p1, p2, pi1);
-                f2 = plane.IntersectSegment(p2, p0, pi2);
+                const bool f0 = s0 != s1;
+                const bool f1 = s1 != s2;
+                const bool f2 = s2 != s0;
 
                 if (f0 && f1 && !f2)
                 {
                     // record the points
                     // f0
-                    addEdgePoint(edge_map, border, pi0, id0, id1, idx);
+                    addEdgePoint(id0, id1);
                     // f1
-                    addEdgePoint(edge_map, border, pi1, id1, id2, idx);
+                    addEdgePoint(id1, id2);
 
                     // record the edges
                     int f0_idx = edge_map[std::pair<int, int>(id0, id1)];
@@ -581,9 +614,9 @@ namespace coacd
                 else if (f1 && f2 && !f0)
                 {
                     // f1
-                    addEdgePoint(edge_map, border, pi1, id1, id2, idx);
+                    addEdgePoint(id1, id2);
                     // f2
-                    addEdgePoint(edge_map, border, pi2, id2, id0, idx);
+                    addEdgePoint(id2, id0);
 
                     // record the edges
                     int f1_idx = edge_map[std::pair<int, int>(id1, id2)];
@@ -630,9 +663,9 @@ namespace coacd
                 else if (f2 && f0 && !f1)
                 {
                     // f2
-                    addEdgePoint(edge_map, border, pi2, id2, id0, idx);
+                    addEdgePoint(id2, id0);
                     // f0
-                    addEdgePoint(edge_map, border, pi0, id0, id1, idx);
+                    addEdgePoint(id0, id1);
 
                     int f0_idx = edge_map[std::pair<int, int>(id0, id1)];
                     int f2_idx = edge_map[std::pair<int, int>(id2, id0)];
@@ -677,26 +710,8 @@ namespace coacd
                 }
                 else if (f0 && f1 && f2)
                 {
-                    // The plane meets all three edges, which geometrically means it
-                    // passes through one of the vertices. Decide which one: either a
-                    // vertex sits on the plane, or two of the intersections coincide.
-                    // When the plane misses a vertex by slightly more than those
-                    // tolerances (which oblique planes do far more often than
-                    // axis-aligned ones) fall back to the vertex closest to it.
-                    int corner;
-                    if (s0 == 0 || (s0 != 0 && s1 != 0 && s2 != 0 && SamePointDetect(pi0, pi2)))
-                        corner = 0;
-                    else if (s1 == 0 || (s0 != 0 && s1 != 0 && s2 != 0 && SamePointDetect(pi0, pi1)))
-                        corner = 1;
-                    else if (s2 == 0 || (s0 != 0 && s1 != 0 && s2 != 0 && SamePointDetect(pi1, pi2)))
-                        corner = 2;
-                    else
-                    {
-                        double d0 = fabs(p0[0] * plane.a + p0[1] * plane.b + p0[2] * plane.c + plane.d);
-                        double d1 = fabs(p1[0] * plane.a + p1[1] * plane.b + p1[2] * plane.c + plane.d);
-                        double d2 = fabs(p2[0] * plane.a + p2[1] * plane.b + p2[2] * plane.c + plane.d);
-                        corner = (d0 <= d1 && d0 <= d2) ? 0 : ((d1 <= d2) ? 1 : 2);
-                    }
+                    // Three intersected edges means one endpoint is on the plane.
+                    const int corner = s0 == 0 ? 0 : (s1 == 0 ? 1 : 2);
 
                     if (corner == 0) // intersect at p0
                     {
@@ -708,7 +723,7 @@ namespace coacd
                         edge_map[std::pair<int, int>(id0, id2)] = vertex_map[id0];
 
                         // f1
-                        addEdgePoint(edge_map, border, pi1, id1, id2, idx);
+                        addEdgePoint(id1, id2);
                         int f1_idx = edge_map[std::pair<int, int>(id1, id2)];
                         int f0_idx = vertex_map[id0];
                         if (s1 == 1)
@@ -744,7 +759,7 @@ namespace coacd
                         edge_map[std::pair<int, int>(id2, id1)] = vertex_map[id1];
 
                         // f2
-                        addEdgePoint(edge_map, border, pi2, id2, id0, idx);
+                        addEdgePoint(id2, id0);
                         int f1_idx = vertex_map[id1];
                         int f2_idx = edge_map[std::pair<int, int>(id2, id0)];
                         if (s0 == 1)
@@ -780,7 +795,7 @@ namespace coacd
                         edge_map[std::pair<int, int>(id0, id2)] = vertex_map[id2];
 
                         // f0
-                        addEdgePoint(edge_map, border, pi0, id0, id1, idx);
+                        addEdgePoint(id0, id1);
                         int f0_idx = edge_map[std::pair<int, int>(id0, id1)];
                         int f1_idx = vertex_map[id2];
                         if (s0 == 1)
@@ -838,6 +853,8 @@ namespace coacd
         vector<int> neg_proj(N);
         for (int i = 0; i < N; i++)
         {
+            if (vertex_map.find(i) != vertex_map.end())
+                continue;
             if (pos_map[i] == true)
             {
                 pos.points.push_back(mesh.points[i]);
@@ -865,6 +882,13 @@ namespace coacd
         }
 
         int pos_N = (int)pos.points.size(), neg_N = (int)neg.points.size();
+
+        // Surface triangles and caps use the same index for an on-plane vertex.
+        for (const auto &[vertex, border_index] : vertex_map)
+        {
+            pos_proj[vertex] = pos_N + border_index + 1;
+            neg_proj[vertex] = neg_N + border_index + 1;
+        }
 
         // border points & triangles
         for (int i = 0; i < (int)final_border.size(); i++)
