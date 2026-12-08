@@ -43,7 +43,7 @@ _lib.CoACD_setLogLevel.restype = None
 _lib.CoACD_freeMeshArray.argtypes = [CoACD_MeshArray]
 _lib.CoACD_freeMeshArray.restype = None
 
-_lib.CoACD_run.argtypes = [
+_decomposition_argtypes = [
     POINTER(CoACD_Mesh),
     c_double,
     c_int,
@@ -55,6 +55,9 @@ _lib.CoACD_run.argtypes = [
     c_int,
     c_bool,
     c_bool,
+]
+_lib.CoACD_run.argtypes = [
+    *_decomposition_argtypes,
     c_bool,
     c_int,
     c_bool,
@@ -64,6 +67,14 @@ _lib.CoACD_run.argtypes = [
     c_bool,
 ]
 _lib.CoACD_run.restype = CoACD_MeshArray
+
+_lib.CoACD_runSourcePoints.argtypes = [
+    *_decomposition_argtypes,
+    c_uint,
+    c_bool,
+    POINTER(CoACD_MeshArray),
+]
+_lib.CoACD_runSourcePoints.restype = c_char_p
 
 
 class Mesh:
@@ -76,6 +87,39 @@ class Mesh:
         self.indices = np.ascontiguousarray(indices, dtype=np.int32)
         assert len(vertices.shape) == 2 and vertices.shape[1] == 3
         assert len(indices.shape) == 2 and indices.shape[1] == 3
+
+
+def _mesh_argument(vertices, indices):
+    return CoACD_Mesh(
+        vertices.ctypes.data_as(POINTER(c_double)),
+        vertices.shape[0],
+        indices.ctypes.data_as(POINTER(c_int)),
+        indices.shape[0],
+    )
+
+
+def _preprocess_mode(mode):
+    return {"on": 1, "off": 2}.get(mode, 0)
+
+
+def _copy_parts(mesh_array, *, source_points=False):
+    parts = []
+    try:
+        for i in range(mesh_array.meshes_count):
+            mesh = mesh_array.meshes_ptr[i]
+            vertices = np.ctypeslib.as_array(
+                mesh.vertices_ptr, (mesh.vertices_count, 3)
+            ).copy()
+            if source_points:
+                parts.append(vertices)
+            else:
+                indices = np.ctypeslib.as_array(
+                    mesh.triangles_ptr, (mesh.triangles_count, 3)
+                ).copy()
+                parts.append([vertices, indices])
+    finally:
+        _lib.CoACD_freeMeshArray(mesh_array)
+    return parts
 
 
 def run_coacd(
@@ -100,27 +144,9 @@ def run_coacd(
 ):
     vertices = np.ascontiguousarray(mesh.vertices, dtype=np.double)
     indices = np.ascontiguousarray(mesh.indices, dtype=np.int32)
-    assert len(vertices.shape) == 2 and vertices.shape[1] == 3
-    assert len(indices.shape) == 2 and indices.shape[1] == 3
-
-    mesh = CoACD_Mesh()
-
-    mesh.vertices_ptr = ctypes.cast(
-        vertices.__array_interface__["data"][0], POINTER(c_double)
-    )
-    mesh.vertices_count = vertices.shape[0]
-
-    mesh.triangles_ptr = ctypes.cast(
-        indices.__array_interface__["data"][0], POINTER(c_int)
-    )
-    mesh.triangles_count = indices.shape[0]
-
-    if preprocess_mode == "on":
-        pm = 1
-    elif preprocess_mode == "off":
-        pm = 2
-    else:
-        pm = 0
+    assert vertices.ndim == 2 and vertices.shape[1] == 3
+    assert indices.ndim == 2 and indices.shape[1] == 3
+    mesh_arg = _mesh_argument(vertices, indices)
 
     if apx_mode == "ch":
         apx = 0
@@ -128,10 +154,10 @@ def run_coacd(
         apx = 1
 
     mesh_array = _lib.CoACD_run(
-        mesh,
+        mesh_arg,
         threshold,
         max_convex_hull,
-        pm,
+        _preprocess_mode(preprocess_mode),
         preprocess_resolution,
         resolution,
         mcts_nodes,
@@ -148,19 +174,50 @@ def run_coacd(
         real_metric,
     )
 
-    meshes = []
-    for i in range(mesh_array.meshes_count):
-        mesh = mesh_array.meshes_ptr[i]
-        vertices = np.ctypeslib.as_array(
-            mesh.vertices_ptr, (mesh.vertices_count, 3)
-        ).copy()
-        indices = np.ctypeslib.as_array(
-            mesh.triangles_ptr, (mesh.triangles_count, 3)
-        ).copy()
-        meshes.append([vertices, indices])
+    return _copy_parts(mesh_array)
 
-    _lib.CoACD_freeMeshArray(mesh_array)
-    return meshes
+
+def run_coacd_source_points(
+    mesh: Mesh,
+    threshold: float = 0.05,
+    max_convex_hull: int = -1,
+    preprocess_mode: str = "auto",
+    preprocess_resolution: int = 50,
+    resolution: int = 2000,
+    mcts_nodes: int = 20,
+    mcts_iterations: int = 150,
+    mcts_max_depth: int = 3,
+    pca: bool = False,
+    merge: bool = True,
+    seed: int = 0,
+    real_metric: bool = False,
+) -> list[np.ndarray]:
+    """Return an (N, 3) array of unquantized vertices for each final CoACD group.
+
+    The groups use the same cuts and merges as the default convex decomposition.
+    Points are returned in input coordinates, before final hull construction.
+    """
+    vertices = np.ascontiguousarray(mesh.vertices, dtype=np.double)
+    indices = np.ascontiguousarray(mesh.indices, dtype=np.int32)
+    if vertices.ndim != 2 or vertices.shape[1] != 3 or len(vertices) < 4:
+        raise ValueError("CoACD needs at least four 3D vertices")
+    if not np.isfinite(vertices).all() or not np.any(np.ptp(vertices, axis=0)):
+        raise ValueError("CoACD needs finite vertices with nonzero extent")
+    if indices.ndim != 2 or indices.shape[1] != 3 or len(indices) < 4:
+        raise ValueError("CoACD needs at least four triangles")
+    if indices.min() < 0 or indices.max() >= len(vertices):
+        raise ValueError("CoACD triangle index is out of bounds")
+
+    mesh_arg = _mesh_argument(vertices, indices)
+    mesh_array = CoACD_MeshArray()
+    error = _lib.CoACD_runSourcePoints(
+        mesh_arg, threshold, max_convex_hull, _preprocess_mode(preprocess_mode),
+        preprocess_resolution, resolution, mcts_nodes, mcts_iterations,
+        mcts_max_depth, pca, merge, seed, real_metric, mesh_array,
+    )
+    if error is not None:
+        raise RuntimeError(error.decode("utf-8", errors="replace"))
+    return _copy_parts(mesh_array, source_points=True)
 
 
 def set_log_level(level: str):

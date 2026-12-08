@@ -70,5 +70,14 @@ CoACD_MeshArray COACD_API CoACD_run(CoACD_Mesh const &input, double threshold,
                                     int apx_mode, unsigned int seed,
                                     bool real_metric);
 
+// Returns unquantized vertices for each final group in input coordinates.
+// On success returns nullptr and writes an array owned by CoACD_freeMeshArray.
+// On failure returns a message valid until the next such call on this thread.
+char const *COACD_API CoACD_runSourcePoints(
+    CoACD_Mesh const &input, double threshold, int max_convex_hull,
+    int preprocess_mode, int prep_resolution, int sample_resolution,
+    int mcts_nodes, int mcts_iteration, int mcts_max_depth, bool pca,
+    bool merge, unsigned int seed, bool real_metric, CoACD_MeshArray &result);
+
 void COACD_API CoACD_setLogLevel(char const *level);
 }

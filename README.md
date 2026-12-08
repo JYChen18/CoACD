@@ -172,6 +172,13 @@ python run_benchmark.py --baseline build-before/main --candidate build/main
 ```
 It alternates runs of the two builds (3 each by default) and prints the median times, how much they vary between runs, the speedup per mesh, and whether the outputs are identical. It exits with an error if any output differs. Speedups smaller than the variation aren't meaningful. Run `python run_benchmark.py --help` for more options, such as other meshes or parameters.
 
+## Source points for external convex hulls
+
+The JYChen18 fork exposes `coacd.run_coacd_source_points(mesh, ...)`. It
+returns one NumPy array of unquantized vertices per final convex group in
+the input coordinate system. Use these points to construct the final hulls
+with an external library while keeping CoACD's cut search and merges.
+
 ## Parameters
 
 Here is the description of the parameters (sorted by importance).

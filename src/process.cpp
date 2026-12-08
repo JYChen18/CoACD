@@ -461,6 +461,7 @@ namespace coacd
                 }
                 costMatrix.resize(erase_idx);
             }
+            meshs = std::move(partMeshs);
         }
 
         return h;
@@ -518,7 +519,7 @@ namespace coacd
         }
     }
 
-    vector<Model> Compute(Model &mesh, Params &params)
+    vector<Model> Compute(Model &mesh, Params &params, bool source_points)
     {
         vector<Model> InputParts = {mesh};
         vector<Model> parts, pmeshs;
@@ -679,11 +680,17 @@ namespace coacd
         if (params.merge)
             MergeConvexHulls(mesh, pmeshs, parts, params);
 
-        if (params.decimate)
-            DecimateConvexHulls(parts, params);
-
-        if (params.extrude)
-            ExtrudeConvexHulls(parts, params);
+        if (source_points)
+        {
+            parts = std::move(pmeshs);
+        }
+        else
+        {
+            if (params.decimate)
+                DecimateConvexHulls(parts, params);
+            if (params.extrude)
+                ExtrudeConvexHulls(parts, params);
+        }
 
 #if defined(_OPENMP)
         end = omp_get_wtime();

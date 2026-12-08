@@ -4,6 +4,8 @@
 #include "../src/preprocess.h"
 #endif
 #include "../src/process.h"
+#include <algorithm>
+#include <utility>
 
 namespace coacd {
 void RecoverParts(vector<Model> &meshes, vector<double> bbox,
@@ -14,14 +16,14 @@ void RecoverParts(vector<Model> &meshes, vector<double> bbox,
   }
 }
 
-std::vector<Mesh> CoACD(Mesh const &input, double threshold,
+static std::vector<Mesh> Decompose(Mesh const &input, double threshold,
                         int max_convex_hull, std::string preprocess_mode,
                         int prep_resolution, int sample_resolution,
                         int mcts_nodes, int mcts_iteration, int mcts_max_depth,
                         bool pca, bool merge, bool decimate, int max_ch_vertex,
                         bool extrude, double extrude_margin,
                         std::string apx_mode, unsigned int seed,
-                        bool real_metric) {
+                        bool real_metric, bool source_points) {
 
   logger::info("threshold               {}", threshold);
   logger::info("max # convex hull       {}", max_convex_hull);
@@ -108,14 +110,32 @@ std::vector<Mesh> CoACD(Mesh const &input, double threshold,
     rot = m.PCA();
   }
 
-  vector<Model> parts = Compute(m, params);
+  vector<Model> parts = Compute(m, params, source_points);
   RecoverParts(parts, bbox, rot);
 
   std::vector<Mesh> result;
+  result.reserve(parts.size());
   for (auto &p : parts) {
-    result.push_back(Mesh{.vertices = p.points, .indices = p.triangles});
+    if (source_points)
+      p.triangles.clear();
+    result.push_back(Mesh{.vertices = std::move(p.points), .indices = std::move(p.triangles)});
   }
   return result;
+}
+
+std::vector<Mesh> CoACD(Mesh const &input, double threshold,
+                        int max_convex_hull, std::string preprocess_mode,
+                        int prep_resolution, int sample_resolution,
+                        int mcts_nodes, int mcts_iteration, int mcts_max_depth,
+                        bool pca, bool merge, bool decimate, int max_ch_vertex,
+                        bool extrude, double extrude_margin,
+                        std::string apx_mode, unsigned int seed,
+                        bool real_metric) {
+  return Decompose(input, threshold, max_convex_hull, std::move(preprocess_mode),
+                   prep_resolution, sample_resolution, mcts_nodes,
+                   mcts_iteration, mcts_max_depth, pca, merge, decimate,
+                   max_ch_vertex, extrude, extrude_margin, std::move(apx_mode),
+                   seed, real_metric, false);
 }
 
 void set_log_level(std::string_view level) {
@@ -150,12 +170,10 @@ void CoACD_freeMeshArray(CoACD_MeshArray arr) {
     arr.meshes_ptr[i].triangles_ptr = nullptr;
     arr.meshes_ptr[i].triangles_count = 0;
   }
-  arr.meshes_count = 0;
-  arr.meshes_ptr = nullptr;
   delete[] arr.meshes_ptr;
 }
 
-CoACD_MeshArray CoACD_run(CoACD_Mesh const &input, double threshold,
+static CoACD_MeshArray Run(CoACD_Mesh const &input, double threshold,
                           int max_convex_hull, int preprocess_mode,
                           int prep_resolution, int sample_resolution,
                           int mcts_nodes, int mcts_iteration,
@@ -163,7 +181,7 @@ CoACD_MeshArray CoACD_run(CoACD_Mesh const &input, double threshold,
                           bool decimate, int max_ch_vertex,
                           bool extrude, double extrude_margin,
                           int apx_mode, unsigned int seed,
-                          bool real_metric) {
+                          bool real_metric, bool source_points) {
   coacd::Mesh mesh;
   for (uint64_t i = 0; i < input.vertices_count; ++i) {
     mesh.vertices.push_back({input.vertices_ptr[3 * i],
@@ -193,32 +211,68 @@ CoACD_MeshArray CoACD_run(CoACD_Mesh const &input, double threshold,
     throw std::runtime_error("invalid approximation mode " + std::to_string(apx_mode));
   }
 
-  auto meshes = coacd::CoACD(mesh, threshold, max_convex_hull, pm,
-                             prep_resolution, sample_resolution, mcts_nodes,
-                             mcts_iteration, mcts_max_depth, pca, merge, decimate, max_ch_vertex,
-                             extrude, extrude_margin, apx, seed, real_metric);
+  auto meshes = coacd::Decompose(mesh, threshold, max_convex_hull, pm,
+                                 prep_resolution, sample_resolution, mcts_nodes,
+                                 mcts_iteration, mcts_max_depth, pca, merge, decimate,
+                                 max_ch_vertex, extrude, extrude_margin, apx, seed,
+                                 real_metric, source_points);
 
-  CoACD_MeshArray arr;
-  arr.meshes_ptr = new CoACD_Mesh[meshes.size()];
-  arr.meshes_count = meshes.size();
+  CoACD_MeshArray arr{new CoACD_Mesh[meshes.size()](), meshes.size()};
+  try {
+    for (size_t i = 0; i < meshes.size(); ++i) {
+      const auto &vertices = meshes[i].vertices;
+      const auto &indices = meshes[i].indices;
+      auto &out = arr.meshes_ptr[i];
+      out.vertices_count = vertices.size();
+      out.triangles_count = indices.size();
+      out.vertices_ptr = new double[vertices.size() * 3];
+      for (size_t j = 0; j < vertices.size(); ++j)
+        std::copy_n(vertices[j].data(), 3, out.vertices_ptr + 3 * j);
 
-  for (size_t i = 0; i < meshes.size(); ++i) {
-    arr.meshes_ptr[i].vertices_ptr = new double[meshes[i].vertices.size() * 3];
-    arr.meshes_ptr[i].vertices_count = meshes[i].vertices.size();
-    for (size_t j = 0; j < meshes[i].vertices.size(); ++j) {
-      arr.meshes_ptr[i].vertices_ptr[3 * j] = meshes[i].vertices[j][0];
-      arr.meshes_ptr[i].vertices_ptr[3 * j + 1] = meshes[i].vertices[j][1];
-      arr.meshes_ptr[i].vertices_ptr[3 * j + 2] = meshes[i].vertices[j][2];
+      if (source_points)
+        continue;
+      out.triangles_ptr = new int[indices.size() * 3];
+      for (size_t j = 0; j < indices.size(); ++j)
+        std::copy_n(indices[j].data(), 3, out.triangles_ptr + 3 * j);
     }
-    arr.meshes_ptr[i].triangles_ptr = new int[meshes[i].indices.size() * 3];
-    arr.meshes_ptr[i].triangles_count = meshes[i].indices.size();
-    for (size_t j = 0; j < meshes[i].indices.size(); ++j) {
-      arr.meshes_ptr[i].triangles_ptr[3 * j] = meshes[i].indices[j][0];
-      arr.meshes_ptr[i].triangles_ptr[3 * j + 1] = meshes[i].indices[j][1];
-      arr.meshes_ptr[i].triangles_ptr[3 * j + 2] = meshes[i].indices[j][2];
-    }
+  } catch (...) {
+    CoACD_freeMeshArray(arr);
+    throw;
   }
   return arr;
+}
+
+CoACD_MeshArray CoACD_run(CoACD_Mesh const &input, double threshold,
+                          int max_convex_hull, int preprocess_mode,
+                          int prep_resolution, int sample_resolution,
+                          int mcts_nodes, int mcts_iteration,
+                          int mcts_max_depth, bool pca, bool merge,
+                          bool decimate, int max_ch_vertex,
+                          bool extrude, double extrude_margin,
+                          int apx_mode, unsigned int seed,
+                          bool real_metric) {
+  return Run(input, threshold, max_convex_hull, preprocess_mode, prep_resolution,
+             sample_resolution, mcts_nodes, mcts_iteration, mcts_max_depth, pca,
+             merge, decimate, max_ch_vertex, extrude, extrude_margin, apx_mode,
+             seed, real_metric, false);
+}
+
+char const *CoACD_runSourcePoints(
+    CoACD_Mesh const &input, double threshold, int max_convex_hull,
+    int preprocess_mode, int prep_resolution, int sample_resolution,
+    int mcts_nodes, int mcts_iteration, int mcts_max_depth, bool pca,
+    bool merge, unsigned int seed, bool real_metric, CoACD_MeshArray &result) {
+  result = {};
+  try {
+    result = Run(input, threshold, max_convex_hull, preprocess_mode, prep_resolution,
+                 sample_resolution, mcts_nodes, mcts_iteration, mcts_max_depth, pca,
+                 merge, false, 256, false, 0.01, apx_ch, seed, real_metric, true);
+    return nullptr;
+  } catch (const std::exception &error) {
+    static thread_local std::string message;
+    message = error.what();
+    return message.c_str();
+  }
 }
 
 void CoACD_setLogLevel(char const *level) {
