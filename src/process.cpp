@@ -3,8 +3,16 @@
 #include "config.h"
 #include "bvh.h"
 
-#include <iostream>
+#include <algorithm>
 #include <cmath>
+#include <iostream>
+#include <vector>
+
+#if defined(WITH_STD_THREADS)
+#include <thread>
+#include <mutex>
+#include <chrono>
+#endif
 
 namespace coacd
 {
@@ -105,7 +113,7 @@ namespace coacd
         return sqrt(pow(pt[0] - p[0], 2) + pow(pt[1] - p[1], 2) + pow(pt[2] - p[2], 2));
     }
 
-    double compute_edge_cost(Model &ch, string apx_mode, int tri_i, int tri_j, vector<int> &rm_pt_idxs)
+    double compute_edge_cost(Model &ch, std::string apx_mode, int tri_i, int tri_j, vector<int> &rm_pt_idxs)
     {
         // Compute the edge length
         double cost = pts_norm(ch.points[tri_i], ch.points[tri_j]);
@@ -138,7 +146,7 @@ namespace coacd
         return cost;
     }
 
-    void DecimateCH(Model &ch, int tgt_pts, string apx_mode)
+    void DecimateCH(Model &ch, int tgt_pts, std::string apx_mode)
     {
         if (tgt_pts >= (int)ch.points.size())
             return;
@@ -244,36 +252,101 @@ namespace coacd
         if (nConvexHulls > 1)
         {
             int bound = ((((nConvexHulls - 1) * nConvexHulls)) >> 1);
-            // Populate the cost matrix
-            vector<double> costMatrix, precostMatrix;
-            costMatrix.resize(bound);    // only keeps the top half of the matrix
-            precostMatrix.resize(bound); // only keeps the top half of the matrix
+            // The cost of a merge is measured between the merged hull and the
+            // union of the two parts' original meshes, so it always states how
+            // concave the resulting hull is with respect to the geometry it has
+            // to cover. Measuring against the two hulls instead would only give
+            // the increment added by this one merge, and those increments
+            // accumulate silently over successive merges.
+            // partMeshs mirrors cvxs: every index change applied to cvxs below
+            // must be applied to it as well.
+            vector<Model> partMeshs = meshs;
 
-            size_t p1, p2;
-#ifdef _OPENMP
-#pragma omp parallel for default(none) shared(costMatrix, precostMatrix, cvxs, params, bound, threshold, meshs) private(p1, p2)
-#endif
-            for (int idx = 0; idx < bound; ++idx)
-            {
-                p1 = (int)(sqrt(8 * idx + 1) - 1) >> 1; // compute nearest triangle number index
-                int sum = (p1 * (p1 + 1)) >> 1;         // compute nearest triangle number from index
-                p2 = idx - sum;                         // modular arithmetic from triangle number
-                p1++;
-                double dist = MeshDist(cvxs[p1], cvxs[p2]);
+            // Populate the cost matrix
+            vector<double> costMatrix;
+            costMatrix.resize(bound); // only keeps the top half of the matrix
+
+            auto process_index = [&](int idx) {
+                // Sampling inside ComputeHCost draws from the thread-local
+                // engine; reseed per pair so the cost does not depend on what
+                // this worker thread happened to process before.
+                random_engine.seed(params.seed);
+                size_t local_p1 = (size_t)(sqrt(8 * idx + 1) - 1) >> 1; // compute nearest triangle number index
+                size_t sum = (local_p1 * (local_p1 + 1)) >> 1;          // compute nearest triangle number from index
+                size_t local_p2 = idx - sum;                        // modular arithmetic from triangle number
+                local_p1++;
+
+                double dist = MeshDist(cvxs[local_p1], cvxs[local_p2]);
                 if (dist < threshold)
                 {
-                    Model combinedCH;
-                    MergeCH(cvxs[p1], cvxs[p2], combinedCH, params);
+                    Model combinedCH, combinedMesh;
+                    MergeCH(cvxs[local_p1], cvxs[local_p2], combinedCH, params);
+                    MergeMesh(partMeshs[local_p1], partMeshs[local_p2], combinedMesh);
 
-                    costMatrix[idx] = ComputeHCost(cvxs[p1], cvxs[p2], combinedCH, params.rv_k, params.resolution, params.seed);
-                    precostMatrix[idx] = max(ComputeHCost(meshs[p1], cvxs[p1], params.rv_k, 3000, params.seed),
-                                             ComputeHCost(meshs[p2], cvxs[p2], params.rv_k, 3000, params.seed));
+                    costMatrix[idx] = ComputeHCost(combinedMesh, combinedCH, params.rv_k, params.resolution, params.seed);
                 }
                 else
                 {
                     costMatrix[idx] = INF;
                 }
+            };
+
+#if defined(_OPENMP)
+            // Use high-performance OpenMP parallel loop (variables are shared explicitly to support legacy GCC compilers).
+            #pragma omp parallel for default(none) shared(bound, process_index, costMatrix, cvxs, params, threshold, partMeshs)
+            for (int idx = 0; idx < bound; ++idx)
+            {
+            	process_index(idx);
             }
+#elif defined(WITH_STD_THREADS)
+            // Fallback to standard library multi-threading when explicitly requested.
+            unsigned int num_threads = std::thread::hardware_concurrency();
+            if (num_threads == 0) num_threads = 4; // Thread count bounds fallback
+            num_threads = std::min(static_cast<unsigned int>(bound), num_threads);
+            
+            std::vector<std::thread> threads;
+            threads.reserve(num_threads);
+            std::vector<std::exception_ptr> exceptions(num_threads);
+            int chunk_size = (bound + num_threads - 1) / num_threads;
+            
+            for (unsigned int t = 0; t < num_threads; ++t)
+            {
+            	threads.emplace_back([t, chunk_size, bound, &process_index, &exceptions]() {
+                    try {
+                        int start_idx = t * chunk_size;
+                        int end_idx = std::min(start_idx + chunk_size, bound);
+                        for (int idx = start_idx; idx < end_idx; ++idx)
+                        {
+                            process_index(idx);
+                        }
+                    } catch (...) {
+                        exceptions[t] = std::current_exception();
+                    }
+            	});
+            }
+            
+            for (auto& th : threads)
+            {
+            	if (th.joinable())
+            	{
+            		th.join();
+            	}
+            }
+
+            for (auto& exc : exceptions)
+            {
+                if (exc)
+                {
+                    std::rethrow_exception(exc);
+                }
+            }
+#else
+            // Fallback to sequential execution when OpenMP and standard threads are disabled.
+            for (int idx = 0; idx < bound; ++idx)
+            {
+                process_index(idx);
+            }
+#endif
 
             size_t costSize = (size_t)cvxs.size();
 
@@ -293,11 +366,6 @@ namespace coacd
                     // if dose not set max nConvexHull, stop the merging when bestCost is larger than the threshold
                     if (bestCost > params.threshold)
                         break;
-                    if (bestCost > max(params.threshold - precostMatrix[addr], 0.01)) // avoid merging two parts that have already used up the treshold
-                    {
-                        costMatrix[addr] = INF;
-                        continue;
-                    }
                 }
                 else
                 {
@@ -307,11 +375,6 @@ namespace coacd
                         if (bestCost > params.threshold + 0.005 && (int)cvxs.size() == params.max_convex_hull)
                             logger::warn("Max concavity {} exceeds the threshold {} due to {} convex hull limitation", bestCost, params.threshold, params.max_convex_hull);
                         break;
-                    }
-                    if ((int)cvxs.size() <= params.max_convex_hull && bestCost > max(params.threshold - precostMatrix[addr], 0.01)) // avoid merging two parts that have already used up the treshold
-                    {
-                        costMatrix[addr] = INF;
-                        continue;
                     }
                 }
 
@@ -326,12 +389,16 @@ namespace coacd
                 assert(p2 < costSize);
 
                 // Make the lowest cost row and column into a new hull
-                Model cch;
+                Model cch, cmesh;
                 MergeCH(cvxs[p1], cvxs[p2], cch, params);
+                MergeMesh(partMeshs[p1], partMeshs[p2], cmesh);
                 cvxs[p2] = cch;
+                partMeshs[p2] = cmesh;
 
                 std::swap(cvxs[p1], cvxs[cvxs.size() - 1]);
                 cvxs.pop_back();
+                std::swap(partMeshs[p1], partMeshs[partMeshs.size() - 1]);
+                partMeshs.pop_back();
 
                 costSize = costSize - 1;
 
@@ -342,10 +409,11 @@ namespace coacd
                     double dist = MeshDist(cvxs[p2], cvxs[i]);
                     if (dist < threshold)
                     {
-                        Model combinedCH;
+                        Model combinedCH, combinedMesh;
                         MergeCH(cvxs[p2], cvxs[i], combinedCH, params);
-                        costMatrix[rowIdx] = ComputeHCost(cvxs[p2], cvxs[i], combinedCH, params.rv_k, params.resolution, params.seed);
-                        precostMatrix[rowIdx++] = max(precostMatrix[p2] + bestCost, precostMatrix[i]);
+                        MergeMesh(partMeshs[p2], partMeshs[i], combinedMesh);
+                        random_engine.seed(params.seed); // per-pair, matching process_index
+                        costMatrix[rowIdx++] = ComputeHCost(combinedMesh, combinedCH, params.rv_k, params.resolution, params.seed);
                     }
                     else
                         costMatrix[rowIdx++] = INF;
@@ -357,10 +425,11 @@ namespace coacd
                     double dist = MeshDist(cvxs[p2], cvxs[i]);
                     if (dist < threshold)
                     {
-                        Model combinedCH;
+                        Model combinedCH, combinedMesh;
                         MergeCH(cvxs[p2], cvxs[i], combinedCH, params);
-                        costMatrix[rowIdx] = ComputeHCost(cvxs[p2], cvxs[i], combinedCH, params.rv_k, params.resolution, params.seed);
-                        precostMatrix[rowIdx] = max(precostMatrix[p2] + bestCost, precostMatrix[i]);
+                        MergeMesh(partMeshs[p2], partMeshs[i], combinedMesh);
+                        random_engine.seed(params.seed); // per-pair, matching process_index
+                        costMatrix[rowIdx] = ComputeHCost(combinedMesh, combinedCH, params.rv_k, params.resolution, params.seed);
                     }
                     else
                         costMatrix[rowIdx] = INF;
@@ -377,10 +446,7 @@ namespace coacd
                     for (size_t i = 0; i < p1; ++i)
                     {
                         if (i != p2)
-                        {
                             costMatrix[rowIdx] = costMatrix[top_row];
-                            precostMatrix[rowIdx] = precostMatrix[top_row];
-                        }
                         ++rowIdx;
                         ++top_row;
                     }
@@ -389,13 +455,11 @@ namespace coacd
                     rowIdx += p1;
                     for (size_t i = p1 + 1; i < costSize; ++i)
                     {
-                        costMatrix[rowIdx] = costMatrix[top_row];
-                        precostMatrix[rowIdx] = precostMatrix[top_row++];
+                        costMatrix[rowIdx] = costMatrix[top_row++];
                         rowIdx += i;
                     }
                 }
                 costMatrix.resize(erase_idx);
-                precostMatrix.resize(erase_idx);
             }
         }
 
@@ -458,11 +522,12 @@ namespace coacd
     {
         vector<Model> InputParts = {mesh};
         vector<Model> parts, pmeshs;
-#ifdef _OPENMP
-        omp_lock_t writelock;
-        omp_init_lock(&writelock);
+
+#if defined(_OPENMP)
         double start, end;
         start = omp_get_wtime();
+#elif defined(WITH_STD_THREADS)
+        auto start_time = std::chrono::steady_clock::now();
 #else
         clock_t start, end;
         start = clock();
@@ -473,19 +538,23 @@ namespace coacd
         logger::info(" - Decomposition (MCTS)");
 
         size_t iter = 0;
-        double cut_area;
         while ((int)InputParts.size() > 0)
         {
             vector<Model> tmp;
             logger::info("iter {} ---- waiting pool: {}", iter, InputParts.size());
-#ifdef _OPENMP
-#pragma omp parallel for default(none) shared(InputParts, params, mesh, writelock, parts, pmeshs, tmp) private(cut_area)
-#endif
-            for (int p = 0; p < (int)InputParts.size(); p++)
-            {
+
+            int num_inputs = (int)InputParts.size();
+            // Each part writes its results into its own slots; they are
+            // compacted in index order after the parallel loop, so pool order
+            // and final part order do not depend on thread completion order.
+            vector<Model> pos_slots(num_inputs), neg_slots(num_inputs);
+            vector<Model> done_ch(num_inputs), done_mesh(num_inputs);
+            vector<char> has_pos(num_inputs, 0), has_neg(num_inputs, 0), done(num_inputs, 0);
+            auto process_mesh_part = [&](int p) {
+                double local_cut_area;
                 random_engine.seed(params.seed);
-                if (p % ((int)InputParts.size() / 10 + 1) == 0)
-                    logger::info("Processing [{:.1f}%]", p * 100.0 / (int)InputParts.size());
+                if (p % (num_inputs / 10 + 1) == 0)
+                    logger::info("Processing [{:.1f}%]", p * 100.0 / num_inputs);
 
                 Model pmesh = InputParts[p], pCH;
                 Plane bestplane;
@@ -503,15 +572,10 @@ namespace coacd
                     Node *best_next_node = MonteCarloTreeSearch(params, node, best_path);
                     if (best_next_node == NULL)
                     {
-#ifdef _OPENMP
-                        omp_set_lock(&writelock);
-#endif
-                        parts.push_back(pCH);
-                        pmeshs.push_back(pmesh);
+                        done_ch[p] = pCH;
+                        done_mesh[p] = pmesh;
+                        done[p] = 1;
                         free_tree(node, 0);
-#ifdef _OPENMP
-                        omp_unset_lock(&writelock);
-#endif
                     }
                     else
                     {
@@ -520,35 +584,91 @@ namespace coacd
                         free_tree(node, 0);
 
                         Model pos, neg;
-                        bool clipf = Clip(pmesh, pos, neg, bestplane, cut_area);
+                        bool clipf = Clip(pmesh, pos, neg, bestplane, local_cut_area);
                         if (!clipf)
                         {
                             logger::error("Wrong clip proposal!");
-                            exit(0);
+                            throw runtime_error("Wrong clip proposal!");
                         }
-#ifdef _OPENMP
-                        omp_set_lock(&writelock);
-#endif
                         if ((int)pos.triangles.size() > 0)
-                            tmp.push_back(pos);
+                        {
+                            pos_slots[p] = pos;
+                            has_pos[p] = 1;
+                        }
                         if ((int)neg.triangles.size() > 0)
-                            tmp.push_back(neg);
-#ifdef _OPENMP
-                        omp_unset_lock(&writelock);
-#endif
+                        {
+                            neg_slots[p] = neg;
+                            has_neg[p] = 1;
+                        }
                     }
                 }
                 else
                 {
-#ifdef _OPENMP
-                    omp_set_lock(&writelock);
-#endif
-                    parts.push_back(pCH);
-                    pmeshs.push_back(pmesh);
-#ifdef _OPENMP
-                    omp_unset_lock(&writelock);
-#endif
+                    done_ch[p] = pCH;
+                    done_mesh[p] = pmesh;
+                    done[p] = 1;
                 }
+            };
+
+#if defined(_OPENMP)
+            #pragma omp parallel for default(none) shared(num_inputs, process_mesh_part)
+            for (int p = 0; p < num_inputs; p++)
+            {
+            	process_mesh_part(p);
+            }
+#elif defined(WITH_STD_THREADS)
+            unsigned int num_threads = std::thread::hardware_concurrency();
+            if (num_threads == 0) num_threads = 4;
+            num_threads = std::min(static_cast<unsigned int>(num_inputs), num_threads);
+
+            std::vector<std::thread> threads;
+            threads.reserve(num_threads);
+            std::vector<std::exception_ptr> exceptions(num_threads);
+            int chunk_size = (num_inputs + num_threads - 1) / num_threads;
+
+            for (unsigned int t = 0; t < num_threads; ++t)
+            {
+            	threads.emplace_back([t, chunk_size, num_inputs, &process_mesh_part, &exceptions]() {
+                    try {
+                        int start_idx = t * chunk_size;
+                        int end_idx = std::min(start_idx + chunk_size, num_inputs);
+                        for (int p = start_idx; p < end_idx; ++p)
+                        {
+                            process_mesh_part(p);
+                        }
+                    } catch (...) {
+                        exceptions[t] = std::current_exception();
+                    }
+            	});
+            }
+            for (auto& th : threads)
+            {
+            	if (th.joinable()) th.join();
+            }
+            for (auto& exc : exceptions)
+            {
+                if (exc)
+                {
+                    std::rethrow_exception(exc);
+                }
+            }
+#else
+            for (int p = 0; p < num_inputs; p++)
+            {
+            	process_mesh_part(p);
+            }
+#endif
+            for (int p = 0; p < num_inputs; p++)
+            {
+                if (done[p])
+                {
+                    parts.push_back(done_ch[p]);
+                    pmeshs.push_back(done_mesh[p]);
+                }
+                if (has_pos[p])
+                    tmp.push_back(pos_slots[p]);
+                if (has_neg[p])
+                    tmp.push_back(neg_slots[p]);
             }
             logger::info("Processing [100.0%]");
             InputParts.clear();
@@ -565,9 +685,13 @@ namespace coacd
         if (params.extrude)
             ExtrudeConvexHulls(parts, params);
 
-#ifdef _OPENMP
+#if defined(_OPENMP)
         end = omp_get_wtime();
         logger::info("Compute Time: {}s", double(end - start));
+#elif defined(WITH_STD_THREADS)
+        auto end_time = std::chrono::steady_clock::now();
+        std::chrono::duration<double> diff = end_time - start_time;
+        logger::info("Compute Time: {}s", diff.count());
 #else
         end = clock();
         logger::info("Compute Time: {}s", double(end - start) / CLOCKS_PER_SEC);

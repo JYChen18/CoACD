@@ -45,9 +45,16 @@ class CMakeBuild(build_ext):
             "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
             "-DOPENVDB_CORE_SHARED=OFF",
             "-DTBB_TEST=OFF",
-            f"-DCMAKE_CXX_FLAGS=-fPIC {'-static-libgcc -static-libstdc++' if system == 'linux' else '/MT /EHsc' if system == 'windows' else ''}"
+            f"-DCMAKE_CXX_FLAGS=-fPIC {'-static-libgcc -static-libstdc++' if system == 'linux' else '/MT /EHsc' if system == 'windows' else '-Wno-missing-template-arg-list-after-template-kw' if system == 'darwin' else ''}",
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
         ]
-        
+        # Dual-OpenMP safety (e.g. ROCm/HIP torch already mapped libgomp): force std::thread.
+        _omp = os.environ.get("COACD_WITH_OPENMP", "").strip().lower()
+        if _omp in ("0", "off", "false", "no"):
+            cmake_args.append("-DWITH_OPENMP=OFF")
+        elif _omp in ("1", "on", "true", "yes"):
+            cmake_args.append("-DWITH_OPENMP=ON")
+
         build_args = []
 
         # if not cmake_generator:
@@ -74,7 +81,7 @@ class CMakeBuild(build_ext):
 
 setup(
     name="coacd",
-    version="1.0.7",
+    version="1.0.14",
     author_email="xiwei@ucsd.edu",
     keywords="collision convex decomposition",
     description="Approximate Convex Decomposition for 3D Meshes with Collision-Aware Concavity and Tree Search",

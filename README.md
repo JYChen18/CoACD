@@ -4,11 +4,17 @@
  [![Build](https://github.com/SarahWeiii/CoACD/actions/workflows/build.yml/badge.svg)](https://github.com/SarahWeiii/CoACD/actions/workflows/build.yml)
  ![PyPI - Downloads](https://img.shields.io/pypi/dm/coacd)
 
-[***News***] CoACD (both Python and C++) is supported on Linux (x86_64), Windows (amd64) and MacOS (x86_64 & apple sillicon) now!
+[***News (2026-09)***] Check our new library, [CuACD](https://github.com/eliphatfs/cuacd) (SIGGRAPH Asia 2026) — a fully GPU-resident ACD implementing the same lookahead-search formulation as CoACD, up to ~100× faster (~0.25s per mesh on an RTX 4090) at matched or better quality!
 
-[***News***] CoACD is now supported in Unity as a package!
+[***News (2026-04)***] CoACD now supports real metric mode (`-rm`), ideal for meshes in real-world scale (e.g., from 3D scans or CAD models in meters). Specify the concavity threshold directly in meters instead of normalized units!
 
-[***News***] CoACD adds "auto" pre-processing mode, which produces better results for manifold meshes!
+[***News (2025-09)***] Check our new library, [PaMO](https://github.com/SarahWeiii/pamo.git), which converts any mesh into a low-poly, manifold, intersection-free mesh in seconds (CUDA required). It’s perfect as a preprocessing tool for CoACD.
+
+[***News (2023-10)***] CoACD (both Python and C++) is supported on Linux (x86_64), Windows (amd64) and MacOS (x86_64 & apple sillicon) now!
+
+[***News (2023-10)***] CoACD is now supported in Unity as a package!
+
+[***News (2023-06)***] CoACD adds "auto" pre-processing mode, which produces better results for manifold meshes!
 
 Approximate convex decomposition enables efficient geometry processing algorithms specifically designed for convex shapes (e.g., collision detection). We propose a method that is better to preserve collision conditions of the input shape with fewer components. It thus supports delicate and efficient object interaction in downstream applications.
 
@@ -29,12 +35,17 @@ import coacd
 mesh = trimesh.load(input_file, force="mesh")
 mesh = coacd.Mesh(mesh.vertices, mesh.faces)
 parts = coacd.run_coacd(mesh) # a list of convex hulls.
+
+# Or use real metric mode (threshold in meters)
+parts = coacd.run_coacd(mesh, threshold=0.01, real_metric=True)
 ```
 The complete example script is in `python/package/bin/coacd`, run it by the following command:
 ```
 cd python
 python package/bin/coacd -i $InputFile -o $OutputFile
 ```
+
+Note: The input mesh must be a triangle mesh. In Blender, you can triangulate the mesh to convert non-triangular faces (e.g., quads or n-gons) to triangles.
 
 ## Unity
 
@@ -105,6 +116,30 @@ cmake .. -DCMAKE_BUILD_TYPE=Release \
 && make main -j
 ```
 
+Parallel backends (CMake options):
+
+* `WITH_OPENMP` (default **ON** on Linux/Windows, **OFF** on macOS): prefer OpenMP when found.
+* `WITH_STD_THREADS` (default **ON**): C++17 `std::thread` fallback used **only** when OpenMP is disabled or missing — never alongside OpenMP.
+
+Examples:
+
+```
+# Default Linux/Windows: OpenMP
+cmake .. -DCMAKE_BUILD_TYPE=Release
+
+# No OpenMP (macOS default, or dual-libgomp environments such as ROCm/HIP torch):
+cmake .. -DCMAKE_BUILD_TYPE=Release -DWITH_OPENMP=OFF
+
+# Fully sequential:
+cmake .. -DCMAKE_BUILD_TYPE=Release -DWITH_OPENMP=OFF -DWITH_STD_THREADS=OFF
+```
+
+For Python wheels from source, set `COACD_WITH_OPENMP=0` to force the std::thread backend:
+
+```
+COACD_WITH_OPENMP=0 pip install .
+```
+
 On Windows (MSVC):
 
 ```
@@ -129,6 +164,14 @@ bash run_example.sh
 * You can adjust the threshold by `-t` to see results with different quality.
 * Three of the examples are from [PartNet-M](https://sapien.ucsd.edu/browse) (Bottle.obj, Kettle.obj, KitchenPot.obj), which are non-manifold. Two of them are from [Thingi10K](https://ten-thousand-models.appspot.com/) (Octocat-v2.obj, SnowFlake.obj), which are both 2-manifold.
 
+## Benchmarking
+
+`run_benchmark.py` runs `main` on the example meshes with a fixed seed and reports the time, the number of convex hulls and a hash of the output for each mesh. To check a change for speed and unchanged results, build `main` before and after the change and compare the two:
+```
+python run_benchmark.py --baseline build-before/main --candidate build/main
+```
+It alternates runs of the two builds (3 each by default) and prints the median times, how much they vary between runs, the speedup per mesh, and whether the outputs are identical. It exits with an error if any output differs. Speedups smaller than the variation aren't meaningful. Run `python run_benchmark.py --help` for more options, such as other meshes or parameters.
+
 ## Parameters
 
 Here is the description of the parameters (sorted by importance).
@@ -151,8 +194,10 @@ Here is the description of the parameters (sorted by importance).
 * `-dt/--max-ch-vertex`: max vertex value for each convex hull, **only when decimate is enabled**, default = 256.
 * `-ex/--extrude`: extrude neighboring convex hulls along the overlapping faces (other faces unchanged), default = false.
 * `-em/--extrude-margin`: extrude margin, **only when extrude is enabled**, default = 0.01.
+* `-rm/--real-metric`: flag to enable real metric mode, where the threshold is interpreted as an error in meters (the input mesh should be in meter scale). The algorithm automatically converts it to the normalized threshold used internally. Default = false.
 * `-am/--approximate-mode`: approximation shape type ("ch" for convex hulls, "box" for cubes), default = "ch". I would recommend using a 2x threshold than it in convex for box approximation.
 * `--seed`: random seed used for sampling, default = random().
+* `-sp/--split` (`--split` in the Python CLI): additionally write each convex part to its own file in an `<output>_parts` folder. Use this for engines that convexify each mesh asset as a whole (e.g. MuJoCo, Bullet): a single merged file always collapses back to one convex shape, while separate files keep holes and concavities intact (see issue #53). Default = false.
 
 An example of changing the parameters:
 ```

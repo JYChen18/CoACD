@@ -1,7 +1,7 @@
 #include "clip.h"
 #include "process.h"
-#include "include/CDTUtils.h"
-#include "include/CDT.h"
+#include "CDTUtils.h"
+#include "CDT.h"
 
 namespace coacd
 {
@@ -147,7 +147,16 @@ namespace coacd
 
         int borderN = (int)points.size();
 
-        CDT::Triangulation<double> cdt;
+        // In rare cases with vertices very close together, CDT may raise
+        // errors from topological inconsistencies if minDistToConstraintEdge
+        // is too low. Using 5e-17 is 10x higher than a threshold seen to
+        // prevent this error on 1 problematic polygon made by CoACD: 
+        // https://gist.github.com/cstegel/d8dbadadb45567d61fcfa4bfa78c9150
+        CDT::Triangulation<double> cdt(
+            CDT::detail::defaults::vertexInsertionOrder,
+            CDT::IntersectingConstraintEdges::TryResolve,
+            /*minDistToConstraintEdge=*/5e-17);
+        
         try
         {
             cdt.insertVertices(
@@ -420,8 +429,8 @@ namespace coacd
 
         const int N = (int)mesh.points.size();
         int idx = 0;
-        bool *pos_map = new bool[N]();
-        bool *neg_map = new bool[N]();
+        vector<bool> pos_map(N);
+        vector<bool> neg_map(N);
 
         map<pair<int, int>, int> edge_map;
         map<int, int> vertex_map;
@@ -668,7 +677,28 @@ namespace coacd
                 }
                 else if (f0 && f1 && f2)
                 {
-                    if (s0 == 0 || (s0 != 0 && s1 != 0 && s2 != 0 && SamePointDetect(pi0, pi2))) // intersect at p0
+                    // The plane meets all three edges, which geometrically means it
+                    // passes through one of the vertices. Decide which one: either a
+                    // vertex sits on the plane, or two of the intersections coincide.
+                    // When the plane misses a vertex by slightly more than those
+                    // tolerances (which oblique planes do far more often than
+                    // axis-aligned ones) fall back to the vertex closest to it.
+                    int corner;
+                    if (s0 == 0 || (s0 != 0 && s1 != 0 && s2 != 0 && SamePointDetect(pi0, pi2)))
+                        corner = 0;
+                    else if (s1 == 0 || (s0 != 0 && s1 != 0 && s2 != 0 && SamePointDetect(pi0, pi1)))
+                        corner = 1;
+                    else if (s2 == 0 || (s0 != 0 && s1 != 0 && s2 != 0 && SamePointDetect(pi1, pi2)))
+                        corner = 2;
+                    else
+                    {
+                        double d0 = fabs(p0[0] * plane.a + p0[1] * plane.b + p0[2] * plane.c + plane.d);
+                        double d1 = fabs(p1[0] * plane.a + p1[1] * plane.b + p1[2] * plane.c + plane.d);
+                        double d2 = fabs(p2[0] * plane.a + p2[1] * plane.b + p2[2] * plane.c + plane.d);
+                        corner = (d0 <= d1 && d0 <= d2) ? 0 : ((d1 <= d2) ? 1 : 2);
+                    }
+
+                    if (corner == 0) // intersect at p0
                     {
                         // f2 = f0 = p0
                         addPoint(vertex_map, border, p0, id0, idx);
@@ -704,7 +734,7 @@ namespace coacd
                             }
                         }
                     }
-                    else if (s1 == 0 || (s0 != 0 && s1 != 0 && s2 != 0 && SamePointDetect(pi0, pi1))) // intersect at p1
+                    else if (corner == 1) // intersect at p1
                     {
                         // f0 = f1 = p1
                         addPoint(vertex_map, border, p1, id1, idx);
@@ -740,7 +770,7 @@ namespace coacd
                             }
                         }
                     }
-                    else if (s2 == 0 || (s0 != 0 && s1 != 0 && s2 != 0 && SamePointDetect(pi1, pi2))) // intersect at p2
+                    else // intersect at p2
                     {
                         // f1 = f2 = p2
                         addPoint(vertex_map, border, p2, id2, idx);
@@ -776,8 +806,6 @@ namespace coacd
                             }
                         }
                     }
-                    else
-                        throw runtime_error("Intersection error. Please report this error to sarahwei0210@gmail.com with your input OBJ and log file.");
                 }
             }
         }
@@ -806,8 +834,8 @@ namespace coacd
         double neg_x_min = INF, neg_x_max = -INF, neg_y_min = INF, neg_y_max = -INF, neg_z_min = INF, neg_z_max = -INF;
 
         int pos_idx = 0, neg_idx = 0;
-        int *pos_proj = new int[N]();
-        int *neg_proj = new int[N]();
+        vector<int> pos_proj(N);
+        vector<int> neg_proj(N);
         for (int i = 0; i < N; i++)
         {
             if (pos_map[i] == true)
@@ -920,10 +948,6 @@ namespace coacd
                                      neg_N + border_map[final_triangles[i][1]] - 1,
                                      neg_N + border_map[final_triangles[i][0]] - 1});
         }
-        delete[] pos_proj;
-        delete[] neg_proj;
-        delete[] neg_map;
-        delete[] pos_map;
 
         return true;
     }

@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -18,7 +19,8 @@ int main(int argc, char *argv[])
   Params params;
 
   // Model files
-  string input_model;
+  std::string input_model;
+  bool split_output = false;
   params.seed = (unsigned)time(NULL);
 
   // args
@@ -122,10 +124,18 @@ int main(int argc, char *argv[])
       {
         sscanf(argv[i + 1], "%le", &params.dmc_thres);
       }
+      if (strcmp(argv[i], "-rm") == 0 || strcmp(argv[i], "--real-metric") == 0)
+      {
+        params.real_metric = true;
+      }
+      if (strcmp(argv[i], "-sp") == 0 || strcmp(argv[i], "--split") == 0)
+      {
+        split_output = true;
+      }
     }
   }
 
-  string ext;
+  std::string ext;
   if (params.input_model.length() > 4)
   {
     ext = params.input_model.substr(params.input_model.length() - 4);
@@ -154,19 +164,35 @@ int main(int argc, char *argv[])
     exit(0);
   }
 
-  if (params.threshold < 0.01)
-    logger::warn("Threshold t exceeds the lower bound and is automatically set as 0.01!");
-  else if (params.threshold > 1)
-    logger::warn("Threshold t exceeds the higher bound and is automatically set as 1!");
-  params.threshold = min(max(params.threshold, 0.01), 1.0);
+  if (!params.real_metric)
+  {
+    if (params.threshold > 1)
+      logger::warn("Threshold t exceeds the higher bound and is automatically set as 1!");
+    params.threshold = min(params.threshold, 1.0);
+  }
 
   Model m;
   array<array<double, 3>, 3> rot;
 
-  SaveConfig(params);
-
   m.LoadOBJ(params.input_model);
   vector<double> bbox = m.Normalize();
+
+  double real_metric_len = 0;
+  double real_metric_original_threshold = params.threshold;
+  if (params.real_metric)
+  {
+    real_metric_len = max(max(bbox[1] - bbox[0], bbox[3] - bbox[2]), bbox[5] - bbox[4]);
+    params.threshold = params.threshold * 2.0 / real_metric_len * 0.8;
+  }
+
+  SaveConfig(params);
+
+  if (params.real_metric)
+  {
+    logger::info("Real metric mode: mesh max length = {:.2f} cm", real_metric_len * 100.0);
+    logger::info("Real metric mode: error threshold = {:.2f} cm", real_metric_original_threshold * 100.0);
+    logger::info("Real metric mode: threshold {:.4f} cm (real) -> {:.4f} (normalized)", real_metric_original_threshold * 100.0, params.threshold);
+  }
   // m.SaveOBJ("normalized.obj");
 
   #if WITH_3RD_PARTY_LIBS
@@ -205,12 +231,20 @@ int main(int argc, char *argv[])
 
   RecoverParts(parts, bbox, rot, params);
 
-  string objName = regex_replace(params.output_name, regex("wrl"), "obj");
-  // string wrlName = regex_replace(params.output_name, regex("obj"), "wrl");
+  std::string objName = regex_replace(params.output_name, std::regex("wrl"), "obj");
 
-  // SaveVRML(wrlName, parts, params);
   SaveOBJs(params.part_output_folder_path_name, params.part_output_file_name, parts, params);
   SaveOBJ(objName, parts, params);
+  if (split_output)
+  {
+    // One OBJ per convex part, so consumers that convexify each mesh asset
+    // (MuJoCo, Bullet, ...) can address the parts individually.
+    std::string folderName = objName.substr(0, objName.length() - 4) + "_parts";
+    std::filesystem::create_directories(folderName);
+    std::string stem = std::filesystem::path(objName).stem().string();
+    SaveOBJs(folderName, stem, parts, params);
+    logger::info("Split output: {} parts written to {}", parts.size(), folderName);
+  }
 
   return 0;
 }
